@@ -16,6 +16,7 @@ import torch
 from transformers import AutoTokenizer
 
 from gliner2.classification.errors import SchemaError
+from gliner2.processing.attributes import expand_entity_attributes
 from gliner2.processing.targets import SurfaceSpan, char_span_to_word_boundaries
 from gliner2.processing.word_splitter import (  # noqa: F401 - public re-exports
     CharLevelSplitter,
@@ -689,6 +690,7 @@ class SchemaTransformer:
         caller_text, schema = record["text"], record["schema"]
         model_text = self._normalize_text(caller_text)
         caller_len = len(caller_text)
+        expand_entity_attributes(schema)
 
         # Build classification prefix
         prefix = self._build_classification_prefix(schema)
