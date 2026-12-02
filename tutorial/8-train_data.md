@@ -2,7 +2,7 @@
 
 GLiNER2 uses JSONL format where each line contains an `input` and `output` field (or alternatively `text` and `schema`). The `input`/`text` is the text to process, and the `output`/`schema` is the schema with labels/annotations.
 
-Training data covers **entities, classifications, json structures, and relations**. The same JSONL format is used for span and boundary (`GLiNER2.5`) models. Span-attribute labels are inferred at inference from entity spans; there is no separate attribute field in JSONL yet.
+Training data covers **entities, entity attributes, classifications, json structures, and relations**. The same JSONL format is used for span and boundary (`GLiNER2.5`) models.
 
 ## Quick Format Reference
 
@@ -26,6 +26,7 @@ Both formats are equivalent - use whichever is more convenient for your workflow
 |-----|------|----------|-------------|
 | `entities` | `dict[str, list[str]]` | No | Entity type → list of entity mentions |
 | `entity_descriptions` | `dict[str, str]` | No | Entity type → description |
+| `entity_attributes` | `dict[str, dict]` | No | Attribute group → label vocabulary and optional query qualification |
 | `classifications` | `list[dict]` | No | List of classification tasks |
 | `json_structures` | `list[dict]` | No | List of structured data extractions |
 | `json_descriptions` | `dict[str, dict[str, str]]` | No | Parent → field → description |
@@ -121,6 +122,22 @@ Entity mentions, structure field values and relation field values are normally s
 | `end` | `int` | Yes | Character offset, exclusive |
 
 ---
+
+### Entity Attributes
+
+Declare group labels and attach gold values to entity mentions. Values can be one
+label or a list; offsets distinguish repeated text.
+
+```jsonl
+{"input": "Alice smiled. Alice frowned.", "output": {"entities": {"person": [{"text": "Alice", "start": 0, "end": 5, "attributes": {"sentiment": "positive"}}, {"text": "Alice", "start": 14, "end": 19, "attributes": {"sentiment": "negative"}}]}, "entity_attributes": {"sentiment": {"labels": ["positive", "negative"], "qualify_labels": true}}}}
+```
+
+`qualify_labels` defaults to `false` and must match inference query naming.
+Omitted groups add no positive targets; `[]` explicitly annotates an empty set.
+Declared labels without positives receive negative supervision. Partial annotation
+is not represented. `multi_label`, `threshold` and `applies_to` belong to inference.
+Invalid attribute annotations cause validated loading to drop the entity task,
+keeping other valid tasks. See [the Python example](13-span_attributes.md#training-attributes).
 
 ## 1. Classification Tasks
 
@@ -624,7 +641,7 @@ This format will fail validation. Each example must contain at least one annotat
 8. **Mix task types** to train multi-task capabilities
 9. **Use consistent formatting** for similar examples
 10. **Include special characters** to ensure robust handling
-11. **Validate your dataset** using `TrainingDataset.validate(strict=True)` to catch annotation errors early
+11. **Validate your dataset** using `TrainingDataset.validate()` to catch annotation errors early
 12. **Check relation consistency** using `validate_relation_consistency()` to ensure all relation types have consistent field structures
 
 ## Validation Checklist
@@ -634,7 +651,7 @@ Make sure your JSONL file is valid by checking:
 - [ ] Required fields (`input`/`output` or `text`/`schema`) are present
 - [ ] **At least one task is present** (entities, classifications, structures, or relations)
 - [ ] Schema structure matches the expected format
-- [ ] Entity spans exist in the input text (entities can be found in the input) - checked in strict validation mode
+- [ ] Entity spans exist in the input text (entities can be found in the input)
 - [ ] Classification labels are from the defined label set
 - [ ] `true_label` is a list or string (string format is converted to list internally)
 - [ ] For multi-label classification, `multi_label` is set to `true` when multiple labels are provided
@@ -644,11 +661,8 @@ Make sure your JSONL file is valid by checking:
 - [ ] Special characters are properly escaped
 - [ ] File encoding is UTF-8
 
-### Validation Modes
+### What Validation Checks
 
-The implementation supports two validation modes:
+`TrainingDataset.validate()` always checks format correctness, required fields and label consistency, and that entity mentions, relation values and structure field values exist in the input text (case-insensitive substring matching). Pass `raise_on_error=False` to get a report instead of an exception.
 
-- **Standard validation**: Checks format correctness, required fields, label consistency
-- **Strict validation**: Additionally checks that entity mentions and relation values exist in the input text (case-insensitive substring matching)
-
-Use strict validation during dataset creation to catch annotation errors early.
+Validate during dataset creation to catch annotation errors early.

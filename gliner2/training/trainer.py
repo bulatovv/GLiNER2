@@ -51,7 +51,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, fields as dataclass_fields, is_dataclass, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -67,6 +67,7 @@ from gliner2.utils.device_errors import is_fatal_device_error
 from gliner2.utils.sync_probe import count_cuda_syncs
 
 # Import training data classes
+from gliner2.training.config import TrainingConfig
 from gliner2.training.data import (
     InputExample, TrainingDataset, DataValidationError,
     DataFormat, detect_data_format, DataLoader_Factory, TrainDataInput
@@ -75,6 +76,7 @@ from gliner2.training.sampler import (
     DistributedLengthGroupedSampler,
     LengthGroupedSampler,
 )
+from gliner2.training.row_order import ConsumedRowOrder
 
 logger = logging.getLogger(__name__)
 
@@ -82,273 +84,6 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # Configuration
 # =============================================================================
-
-@dataclass
-class TrainingConfig:
-    """
-    Complete training configuration.
-    
-    Parameters
-    ----------
-    output_dir : str
-        Directory for saving checkpoints and logs.
-    experiment_name : str
-        Name of the experiment (used for logging).
-    num_epochs : int
-        Number of training epochs.
-    max_steps : int
-        Maximum training steps (-1 = determined by epochs).
-    batch_size : int
-        Training batch size per device.
-    eval_batch_size : int
-        Evaluation batch size.
-    gradient_accumulation_steps : int
-        Number of gradient accumulation steps.
-    encoder_lr : float
-        Learning rate for encoder parameters.
-    task_lr : float
-        Learning rate for task-specific parameters.
-    weight_decay : float
-        Weight decay for AdamW optimizer.
-    max_grad_norm : float
-        Maximum gradient norm for clipping.
-    scheduler_type : str
-        LR scheduler type: "linear", "cosine", "cosine_restarts", "constant".
-    warmup_ratio : float
-        Warmup ratio (portion of total steps).
-    warmup_steps : int
-        Explicit warmup steps (overrides warmup_ratio if > 0).
-    fp16 : bool
-        Use FP16 mixed precision.
-    bf16 : bool
-        Use BF16 mixed precision.
-    eval_strategy : str
-        When to evaluate and save: "epoch", "steps", or "no".
-    eval_steps : int
-        Evaluate and save every N steps (if eval_strategy="steps").
-    save_total_limit : int
-        Maximum checkpoints to keep.
-    save_best : bool
-        Save best model based on metric.
-    metric_for_best : str
-        Metric to use for best model selection.
-    greater_is_better : bool
-        Whether higher metric is better.
-    logging_steps : int
-        Log every N steps (updates progress bar metrics).
-    report_to_wandb : bool
-        Enable Weights & Biases logging.
-    wandb_project : str, optional
-        W&B project name.
-    early_stopping : bool
-        Enable early stopping.
-    early_stopping_patience : int
-        Patience for early stopping.
-    num_workers : int
-        DataLoader workers.
-    seed : int
-        Random seed.
-    validate_data : bool
-        Validate training data before training.
-    use_lora : bool
-        Enable LoRA (Low-Rank Adaptation) for parameter-efficient fine-tuning.
-    lora_r : int
-        LoRA rank (bottleneck dimension). Higher = more parameters but better approximation.
-        Typical values: 4, 8, 16, 32, 64.
-    lora_alpha : float
-        LoRA scaling factor. Final scaling is alpha/r. Typical: 2*r.
-    lora_dropout : float
-        Dropout probability for LoRA layers.
-    lora_target_modules : List[str]
-        Module groups to apply LoRA to. Options:
-        - "encoder": All encoder layers (query, key, value, dense)
-        - "encoder.query": Only query layers in encoder
-        - "encoder.key": Only key layers in encoder
-        - "encoder.value": Only value layers in encoder
-        - "encoder.dense": Only dense (FFN) layers in encoder
-        - "span_rep": All linear layers in span representation
-        - "classifier": All linear layers in classifier head
-        - "count_embed": All linear layers in count embedding
-        - "count_pred": All linear layers in count prediction
-        Default: All modules for maximum adaptation.
-    save_adapter_only : bool
-        When use_lora=True, save only adapter weights (not full model).
-    """
-    output_dir: str = "./output"
-    experiment_name: str = "gliner2"
-    num_epochs: int = 10
-    max_steps: int = -1
-    batch_size: int = 2
-    eval_batch_size: int = 8
-    gradient_accumulation_steps: int = 1
-    encoder_lr: float = 1e-5
-    task_lr: float = 5e-4
-    weight_decay: float = 0.01
-    adam_beta1: float = 0.9
-    adam_beta2: float = 0.999
-    adam_epsilon: float = 1e-8
-    max_grad_norm: float = 1.0
-    scheduler_type: str = "linear"
-    warmup_ratio: float = 0.1
-    warmup_steps: int = 0
-    num_cycles: float = 0.5
-    fp16: Optional[bool] = None
-    bf16: Optional[bool] = None
-    eval_strategy: str = "steps"
-    eval_steps: int = 500
-    save_total_limit: int = 3
-    save_best: bool = True
-    metric_for_best: str = "eval_loss"
-    greater_is_better: bool = False
-    logging_steps: int = 1
-    logging_first_step: bool = True
-    report_to_wandb: bool = False
-    wandb_project: Optional[str] = None
-    wandb_entity: Optional[str] = None
-    wandb_run_name: Optional[str] = None
-    wandb_tags: List[str] = field(default_factory=list)
-    wandb_notes: Optional[str] = None
-    early_stopping: bool = False
-    early_stopping_patience: int = 3
-    early_stopping_threshold: float = 0.0
-    num_workers: int = 4
-    pin_memory: bool = True
-    prefetch_factor: int = 2
-    seed: int = 42
-    deterministic: bool = False
-    local_rank: int = -1
-    debug: bool = False
-    max_train_samples: int = -1
-    max_eval_samples: int = -1
-    validate_data: bool = True
-    max_len: Optional[int] = None
-
-    # Strict training invariants (boundary architecture; harmless for span).
-    # When strict_training is True: processor/model exceptions propagate, a
-    # non-finite loss raises (unless ignore_nonfinite_losses is enabled), and
-    # batch-size discrepancies raise. ``skip_step_errors`` is an explicit
-    # single-process recovery override for faulty micro-batches.
-    strict_training: bool = True
-    ignore_nonfinite_losses: bool = False
-    skip_step_errors: bool = False
-    allow_invalid_samples: bool = False
-    log_proposal_metrics: bool = True
-    gold_injection_start: float = 1.0
-    gold_injection_end: float = 0.25
-    gold_injection_hold_frac: float = 0.15
-    diagnostics_every_n_steps: int = 0
-    profile_first_n_steps: int = 0
-    # Dump complete CPU-side preprocessed batches before these global steps.
-    debug_global_steps: List[int] = field(default_factory=list)
-    ddp_consensus_check: bool = True
-    ddp_find_unused_parameters: bool = False
-    ddp_static_graph: bool = True
-    dry_run_recall_steps: int = 0
-    gate_recall: float = 0.97
-    gate_long_recall: float = 0.93
-    # Gold-capacity overflow policy for boundary targets: "raise" (default,
-    # no silent loss), "truncate_with_warning", or "skip_sample".
-    on_capacity_exceeded: str = "raise"
-    # Filter an entity query's independently re-searched listed-value matches
-    # down to the maximal, non-contained spans before they become gold
-    # mentions (see boundary_preprocessing._dedupe_contained_spans). Defaults
-    # to the corrected behavior; set False to restore the pre-fix behavior.
-    dedupe_contained_entity_spans: bool = True
-    group_by_length: bool = True
-    length_group_window_batches: int = 50
-    compile_model: bool = False
-    gradient_checkpointing: bool = False
-    fused_optimizer: bool = True
-    allow_tf32: bool = True
-    float32_matmul_precision: str = "high"
-
-    # LoRA Configuration (Parameter-Efficient Fine-Tuning)
-    use_lora: bool = False
-    lora_r: int = 16
-    lora_alpha: float = 32.0
-    lora_dropout: float = 0.0
-    lora_use_dora: bool = False
-    lora_target_modules: List[str] = field(default_factory=lambda: ["encoder", "span_rep", "classifier", "count_embed", "count_pred"])
-    save_adapter_only: bool = True  # Only applies when use_lora=True
-
-    def __post_init__(self):
-        self._precision_explicit = self.fp16 is not None or self.bf16 is not None
-        if self.fp16 is None:
-            self.fp16 = True
-        if self.bf16 is None:
-            self.bf16 = False
-        if self.fp16 and self.bf16:
-            raise ValueError("Cannot use both fp16 and bf16")
-        if not 0.0 <= self.gold_injection_start <= 1.0:
-            raise ValueError("gold_injection_start must be in [0, 1]")
-        if not 0.0 <= self.gold_injection_end <= 1.0:
-            raise ValueError("gold_injection_end must be in [0, 1]")
-        if not 0.0 <= self.gold_injection_hold_frac <= 1.0:
-            raise ValueError("gold_injection_hold_frac must be in [0, 1]")
-        if self.diagnostics_every_n_steps < 0:
-            raise ValueError("diagnostics_every_n_steps must be >= 0")
-        if self.profile_first_n_steps < 0:
-            raise ValueError("profile_first_n_steps must be >= 0")
-        if self.dry_run_recall_steps < 0:
-            raise ValueError("dry_run_recall_steps must be >= 0")
-        if not 0.0 <= self.gate_recall <= 1.0:
-            raise ValueError("gate_recall must be in [0, 1]")
-        if not 0.0 <= self.gate_long_recall <= 1.0:
-            raise ValueError("gate_long_recall must be in [0, 1]")
-        if self.bf16 and not torch.cuda.is_bf16_supported():
-            raise RuntimeError("bf16 was requested but this CUDA device does not support it")
-        
-        # Validate logging_steps
-        if self.logging_steps <= 0:
-            raise ValueError(f"logging_steps must be > 0, got {self.logging_steps}")
-        
-        # Validate batch_size
-        if self.batch_size <= 0:
-            raise ValueError(f"batch_size must be > 0, got {self.batch_size}")
-        
-        if self.eval_batch_size <= 0:
-            raise ValueError(f"eval_batch_size must be > 0, got {self.eval_batch_size}")
-        
-        # Validate gradient_accumulation_steps
-        if self.gradient_accumulation_steps <= 0:
-            raise ValueError(f"gradient_accumulation_steps must be > 0, got {self.gradient_accumulation_steps}")
-
-        if self.on_capacity_exceeded not in ("raise", "truncate_with_warning", "skip_sample"):
-            raise ValueError(
-                "on_capacity_exceeded must be 'raise', 'truncate_with_warning', or "
-                f"'skip_sample', got {self.on_capacity_exceeded!r}"
-            )
-        if self.length_group_window_batches <= 0:
-            raise ValueError("length_group_window_batches must be > 0")
-        if self.float32_matmul_precision not in ("highest", "high", "medium"):
-            raise ValueError(
-                "float32_matmul_precision must be 'highest', 'high', or 'medium'"
-            )
-        
-        # Validate LoRA configuration
-        if self.use_lora:
-            if self.lora_r <= 0:
-                raise ValueError(f"lora_r must be > 0, got {self.lora_r}")
-            if self.lora_alpha <= 0:
-                raise ValueError(f"lora_alpha must be > 0, got {self.lora_alpha}")
-            if not 0 <= self.lora_dropout < 1:
-                raise ValueError(f"lora_dropout must be in [0, 1), got {self.lora_dropout}")
-            if not self.lora_target_modules:
-                raise ValueError("lora_target_modules cannot be empty when use_lora=True")
-
-    @property
-    def effective_batch_size(self) -> int:
-        return self.batch_size * self.gradient_accumulation_steps
-
-    def save(self, path: str):
-        with open(path, 'w') as f:
-            json.dump(asdict(self), f, indent=2)
-
-    @classmethod
-    def load(cls, path: str) -> 'TrainingConfig':
-        with open(path) as f:
-            return cls(**json.load(f))
-
 
 # =============================================================================
 # Dataset
@@ -402,7 +137,7 @@ class ExtractorDataset(Dataset):
             checks that entity spans, relation values, and structure
             field values exist in the text.
         """
-        self.data = DataLoader_Factory.load(
+        self.data, self.source_indices = DataLoader_Factory.load_indexed(
             data=data,
             max_samples=max_samples,
             shuffle=shuffle,
@@ -410,6 +145,7 @@ class ExtractorDataset(Dataset):
             validate=validate,
         )
         self.lengths = self._load_or_compute_lengths(data)
+        self.track_row_ordinals = False
 
     @staticmethod
     def _record_text(record: Dict[str, Any]) -> str:
@@ -476,9 +212,10 @@ class ExtractorDataset(Dataset):
         record = self.data[idx]
         # Handle both formats
         if "input" in record:
-            return record["input"], record["output"]
+            pair = (record["input"], record["output"])
         else:
-            return record["text"], record["schema"]
+            pair = (record["text"], record["schema"])
+        return (*pair, idx) if self.track_row_ordinals else pair
 
     # Factory methods for explicit creation
     @classmethod
@@ -517,6 +254,7 @@ class ExtractorCollator:
             on_capacity_exceeded: str = "raise",
             allow_invalid_samples: bool = False,
             dedupe_contained_entity_spans: bool = True,
+            track_row_ordinals: bool = False,
     ):
         self.processor = processor
         self.is_training = is_training
@@ -535,6 +273,7 @@ class ExtractorCollator:
         # gliner2.processing.boundary_preprocessing._dedupe_contained_spans);
         # defaults to the corrected behavior.
         self.dedupe_contained_entity_spans = dedupe_contained_entity_spans
+        self.track_row_ordinals = track_row_ordinals
 
     def __call__(self, batch: List[Tuple[str, Dict]]):
         """
@@ -546,6 +285,10 @@ class ExtractorCollator:
         Returns:
             PreprocessedBatch ready for model.forward()
         """
+        ordinals = None
+        if self.track_row_ordinals:
+            ordinals = tuple(item[2] for item in batch)
+            batch = [(item[0], item[1]) for item in batch]
         if self.is_training:
             kwargs = dict(
                 max_len=self.max_len, architecture=self.architecture,
@@ -558,7 +301,12 @@ class ExtractorCollator:
                     error_policy="skip",
                     ignore_missing_entities=True,
                 )
-            return self.processor.collate_fn_train(batch, **kwargs)
+            processed = self.processor.collate_fn_train(batch, **kwargs)
+            if ordinals is not None:
+                if len(processed) != len(ordinals):
+                    raise ValueError("row-order receipt cannot attest skipped training rows")
+                processed._source_ordinals = ordinals
+            return processed
         else:
             kwargs = dict(
                 max_len=self.max_len, architecture=self.architecture,
@@ -700,6 +448,10 @@ class ExtractorTrainer:
     ):
         self.model = model
         self.config = config
+        self._row_order_receipt: ConsumedRowOrder | None = None
+        self._row_source_indices: tuple[int, ...] = ()
+        if config.bf16 and not torch.cuda.is_bf16_supported():
+            raise RuntimeError("bf16 was requested but this CUDA device does not support it")
         if (
             getattr(model, "architecture", "span") == "boundary"
             and not getattr(config, "_precision_explicit", True)
@@ -759,7 +511,9 @@ class ExtractorTrainer:
             enable = getattr(encoder, "gradient_checkpointing_enable", None)
             if enable is None:
                 raise ValueError("encoder does not support gradient checkpointing")
-            enable()
+            # Non-reentrant checkpointing keeps adapter gradients when frozen
+            # embeddings produce inputs without requires_grad.
+            enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if config.compile_model:
             compile_method = getattr(base_model, "compile", None)
             if compile_method is None:
@@ -789,6 +543,7 @@ class ExtractorTrainer:
         np.random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
+        torch.use_deterministic_algorithms(self.config.deterministic)
         if self.config.deterministic:
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
@@ -860,9 +615,14 @@ class ExtractorTrainer:
         if not self.config.use_lora:
             logger.info("LoRA is disabled")
             return
+        from gliner2.training.lora import PeftModel, _PeftLoraLayer
 
-        from gliner2.training.lora import _PeftLoraLayer
-
+        if isinstance(self.model, PeftModel):
+            from gliner2.training.session_adapters import validate_loaded_adapter
+            validate_loaded_adapter(self.model, self.config)
+            self.lora_layers = {n: m for n, m in self.model.named_modules() if isinstance(m, _PeftLoraLayer)}
+            self.model._lora_layers = self.lora_layers
+            return
         for p in self.model.parameters():
             p.requires_grad = False
         logger.info("Froze all model parameters for LoRA training")
@@ -1120,6 +880,16 @@ class ExtractorTrainer:
             return 0.0
         return max(1.0 - step / anneal_steps, 0.0)
 
+    @staticmethod
+    def _ddp_full_touch(model) -> torch.Tensor:
+        """An exactly-zero term reaching EVERY trainable parameter on every step, so plain DDP sees the same used set.
+
+        Which parameters receive a gradient varies by batch (classifier, count head, relation and record heads each
+        only on batches carrying their task). Plain DDP (find_unused_parameters=False) then fails "Expected to have
+        finished reduction"; find_unused_parameters=True cannot be used because forward returns tensors that are not
+        part of the loss. Touching every parameter every step keeps the used set constant and every gradient reduced."""
+        return sum(p.sum() * 0.0 for p in model.parameters() if p.requires_grad)
+
     def _backward_one(
         self,
         batch,
@@ -1226,6 +996,8 @@ class ExtractorTrainer:
                     reported_loss = loss.detach()
                     if self.config.gradient_accumulation_steps > 1:
                         loss = loss / self.config.gradient_accumulation_steps
+                    if self.is_distributed:
+                        loss = loss + self._ddp_full_touch(model)
 
                 if self.config.fp16:
                     self.scaler.scale(loss).backward()
@@ -1321,13 +1093,15 @@ class ExtractorTrainer:
         )
 
         if self.config.fp16:
+            previous_scale = self.scaler.get_scale()
             self.scaler.step(self.optimizer)
             self.scaler.update()
+            if self.scaler.get_scale() < previous_scale:
+                self.optimizer.zero_grad(set_to_none=True)
+                return False
         else:
             self.optimizer.step()
 
-        # Non-finite loss/gradient handling is device-side before this point.
-        # Avoid GradScaler.get_scale(), which synchronizes every optimizer step.
         self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
         return True
@@ -1369,13 +1143,17 @@ class ExtractorTrainer:
                 [{"params": lora_params, "lr": self.config.task_lr, "weight_decay": self.config.weight_decay}],
                 **optimizer_kwargs,
             )
-        # Normal training: separate LRs for encoder and task-specific layers.
+        # Normal training: separate LRs for the pretrained backbone (``encoder.*``)
+        # and task-specific heads (including ``boundary_head.boundary_encoder`` and
+        # ``boundary_head.candidate_encoder``, which are randomly initialized task
+        # head layers and must train at ``task_lr``, not ``encoder_lr``).
         encoder_params = []
         task_params = []
         for name, param in self.model.named_parameters():
             if not param.requires_grad:
                 continue
-            if "encoder" in name:
+            clean = name[len("module."):] if name.startswith("module.") else name
+            if clean == "encoder" or clean.startswith("encoder."):
                 encoder_params.append(param)
             else:
                 task_params.append(param)
@@ -1486,6 +1264,11 @@ class ExtractorTrainer:
         return metrics
 
     def _create_dataloader(self, dataset: ExtractorDataset, batch_size: int, shuffle: bool = True, is_training: bool = True) -> DataLoader:
+        track_row_ordinals = is_training and self._row_order_receipt is not None
+        if track_row_ordinals:
+            if not isinstance(dataset, ExtractorDataset):
+                raise ValueError("row-order receipt requires an ExtractorDataset")
+            dataset.track_row_ordinals = True
         sampler = None
         base_model = (
             self.model.module
@@ -1519,6 +1302,11 @@ class ExtractorTrainer:
         elif self.is_distributed:
             sampler = DistributedSampler(dataset, shuffle=shuffle)
             shuffle = False
+        if track_row_ordinals:
+            self._row_order_receipt.bind_sampler(
+                f"native.length_grouped(window={self.config.length_group_window_batches})"
+                if use_length_groups else "native.random" if shuffle else "native.sequential"
+            )
 
         model_config = self._get_model_config()
         max_len = self.config.max_len or getattr(model_config, "max_len", None)
@@ -1534,6 +1322,7 @@ class ExtractorTrainer:
             on_capacity_exceeded=self.config.on_capacity_exceeded,
             allow_invalid_samples=self.config.allow_invalid_samples,
             dedupe_contained_entity_spans=self.config.dedupe_contained_entity_spans,
+            track_row_ordinals=track_row_ordinals,
         )
 
         # Fix Bug #1 & #9: Handle small datasets
@@ -1566,6 +1355,10 @@ class ExtractorTrainer:
             self,
             train_data: TrainDataInput = None,
             eval_data: TrainDataInput = None,
+            *,
+            row_order_attempt_id: str | None = None,
+            row_order_identities: Sequence[str] | None = None,
+            row_order_source_binding: str | None = None,
     ) -> Dict[str, Any]:
         """
         Main training loop.
@@ -1583,6 +1376,10 @@ class ExtractorTrainer:
         eval_data : TrainDataInput, optional
             Evaluation data (same formats supported).
 
+        row_order_attempt_id, row_order_identities, row_order_source_binding : optional
+            Together, request a consumed-row-order receipt: one private 64-hex
+            identity per ``train_data`` source row, hashed in consumption order.
+
         Returns
         -------
         Dict[str, Any]
@@ -1595,7 +1392,31 @@ class ExtractorTrainer:
         if train_data is None:
             raise ValueError("No training data provided")
 
+        if row_order_attempt_id is not None and self.is_distributed:
+            raise ValueError("global row-order receipt is unavailable for distributed training")
+        self._row_order_receipt = None
+        if (
+            row_order_attempt_id is not None
+            or row_order_identities is not None
+            or row_order_source_binding is not None
+        ):
+            if row_order_attempt_id is None or row_order_identities is None or row_order_source_binding is None:
+                raise ValueError("row-order receipt requires an attempt, row identities and a source binding")
+            self._row_order_receipt = ConsumedRowOrder(
+                attempt_id=row_order_attempt_id, seed=self.config.seed, shuffle=True,
+                row_identities=row_order_identities, source_binding=row_order_source_binding,
+            )
         train_dataset = self._prepare_data(train_data, is_train=True)
+        self._row_source_indices = ()
+        if self._row_order_receipt is not None:
+            if not isinstance(train_dataset, ExtractorDataset):
+                raise ValueError("row-order receipt requires an ExtractorDataset")
+            self._row_source_indices = tuple(train_dataset.source_indices)
+            if (
+                not self._row_source_indices
+                or max(self._row_source_indices) >= self._row_order_receipt.row_count
+            ):
+                raise ValueError("row-order identities do not cover the training rows")
         eval_dataset = self._prepare_data(eval_data, is_train=False) if eval_data else None
 
         # Fix Bug #7: Validate training setup
@@ -1805,6 +1626,14 @@ class ExtractorTrainer:
                     continue
 
                 tr_loss += micro_loss
+                if self._row_order_receipt is not None:
+                    ordinals = getattr(batch, "_source_ordinals", None)
+                    if not isinstance(ordinals, tuple) or len(ordinals) != len(batch):
+                        raise ValueError("training batch has no exact consumed row ordinals")
+                    self._row_order_receipt.observe(
+                        epoch=epoch,
+                        positions=tuple(self._row_source_indices[index] for index in ordinals),
+                    )
                 epoch_loss += micro_loss
                 epoch_steps += 1
                 micro += 1
@@ -1920,7 +1749,7 @@ class ExtractorTrainer:
 
         self._cleanup_distributed()
 
-        return {
+        result = {
             "total_steps": self.global_step,
             "total_epochs": self.epoch + 1,
             "total_time_seconds": total_time,
@@ -1929,6 +1758,9 @@ class ExtractorTrainer:
             "train_metrics_history": self.train_metrics_history,
             "eval_metrics_history": self.eval_metrics_history,
         }
+        if self._row_order_receipt is not None:
+            result["consumed_row_order"] = self._row_order_receipt.receipt()
+        return result
 
     def _evaluate(self, eval_dataset: ExtractorDataset) -> Dict[str, float]:
         logger.info("Running evaluation...")
@@ -2111,22 +1943,14 @@ class ExtractorTrainer:
         save_start = time.time()
 
         if self.config.use_lora and self.config.save_adapter_only:
-            # PEFT-native format only: ``self.model`` is a ``PeftModel``, so
-            # ``save_pretrained`` writes ``adapter_config.json`` (with
-            # ``peft_type: "LORA"``) + ``adapter_model.safetensors``, which is
-            # what ``PeftModel.from_pretrained`` and every downstream PEFT
-            # consumer expect. The pre-migration code also invoked
-            # ``gliner2.training.lora.save_lora_adapter`` here to emit the
-            # legacy ``adapter_weights.safetensors`` + gliner2 ``LoRAAdapterConfig``
-            # alongside the PEFT files, but ``LoRAAdapterConfig.save`` writes
-            # to the same ``adapter_config.json`` path and **clobbers** the
-            # PEFT config (strips ``peft_type``), so any PEFT reader then blew
-            # up with ``KeyError: 'peft_type'`` at ``PeftConfig._get_peft_type``.
-            # Legacy callers that still need the gliner2-native directory
-            # shape can invoke ``save_lora_adapter`` directly on a
-            # checkpoint dir after training — the shim is preserved with
-            # ``PendingDeprecationWarning`` in ``gliner2/training/lora.py``.
-            self.model.save_pretrained(str(checkpoint_dir))
+            # PEFT-native format plus the extractor ``config.json`` so
+            # ``AutoExtractor.from_pretrained`` can reload the adapter directory
+            # with any saved config metadata. Do not also call
+            # ``save_lora_adapter``: ``LoRAAdapterConfig.save`` overwrites
+            # ``adapter_config.json`` and strips ``peft_type``.
+            from gliner2.training.lora import save_adapter_checkpoint
+
+            save_adapter_checkpoint(self.model, checkpoint_dir)
             checkpoint_type = "adapter"
             trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
         else:
